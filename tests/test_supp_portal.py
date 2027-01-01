@@ -83,6 +83,12 @@ class PortalTests(unittest.TestCase):
             worker.handle(dict(msg, text="查IP 192.0.2.1"))
             query.assert_called_with("查IP 192.0.2.1", settings, True)
 
+    def test_login_and_member_urls_share_one_origin(self):
+        for suffix in ("", "/", "/#/login", "/#/user/user"):
+            self.assertEqual(portal.origin_for(ORIGIN + suffix), ORIGIN)
+        with self.assertRaises(portal.PortalError):
+            portal.origin_for(ORIGIN + "/#/login/other")
+
     def test_session_is_bound_to_origin(self):
         for value in ("http://admin.example.test", ORIGIN + "/other", "https://x@y.test"):
             with self.assertRaises(portal.PortalError):
@@ -153,13 +159,15 @@ class PortalTests(unittest.TestCase):
           <script>
           function signin() {
             const fields = document.querySelectorAll("input");
-            if (Array.from(fields, e => e.value).join(",") === "demo,example,123456") {
+            if (location.hash === '#/login' &&
+                Array.from(fields, e => e.value).join(",") === "demo,example,123456") {
                 localStorage.setItem("fixture", "ok");
+                location.hash = '#/user/user';
                 render();
             }
           }
           function render() {
-            if (localStorage.getItem("fixture") === "ok") {
+            if (location.hash === '#/user/user' && localStorage.getItem("fixture") === "ok") {
               document.getElementById("form").innerHTML =
                 '<textarea placeholder="单个模糊搜索，多个可换行粘贴"></textarea>' +
                 '<div class="member-account-table"><div class="el-table__empty-text">' +

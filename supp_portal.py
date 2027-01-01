@@ -25,9 +25,9 @@ EMPTY = "没有符合条件的账号"
 def origin_for(raw):
     url = urlsplit(raw.strip())
     if (url.scheme != "https" or not url.hostname or url.username is not None
-            or url.path not in ("", "/") or url.query or url.fragment not in ("", "/user/user")
+            or url.path not in ("", "/") or url.query or url.fragment not in ("", "/login", "/user/user")
             or "\\" in raw or any(c.isspace() for c in raw.strip())):
-        raise PortalError("请填写新后台 HTTPS 根地址或用户列表网址。")
+        raise PortalError("请填写新后台 HTTPS 登录网址、根地址或用户列表网址。")
     return "https://" + url.netloc
 
 
@@ -140,12 +140,13 @@ def browser():
             instance.close()
 
 
-def open_page(instance, origin, session=None):
+def open_page(instance, origin, session=None, *, login_page=False):
     context = instance.new_context(locale="zh-CN", storage_state=session,
                                    viewport={"width": 1800, "height": 1050})
     page = context.new_page()
     page.set_default_timeout(20000)
-    page.goto(origin + "/#/user/user", wait_until="domcontentloaded", timeout=45000)
+    route = "/#/login" if login_page else "/#/user/user"
+    page.goto(origin + route, wait_until="domcontentloaded", timeout=45000)
     page.locator('textarea[placeholder="' + SEARCH + '"], input[type=password]').first.wait_for(state="visible")
     if origin_for_page(page) != origin:
         raise PortalError("后台域名发生跳转，已停止。")
@@ -175,10 +176,10 @@ def login(origin, state_file):
     if not core.get_fernet_cipher():
         raise PortalError("请设置 CHANNEL_QUERY_MASTER_KEY。")
     with browser() as instance:
-        page = open_page(instance, origin)
+        page = open_page(instance, origin, login_page=True)
         if not page.locator("input[type=password]").first.is_visible():
             raise PortalError("未出现登录表单。")
-        print("仅登录此后台：" + origin, flush=True)
+        print("仅登录此后台：" + origin + "/#/login", flush=True)
         username = input("后台用户名：").strip()
         password = getpass.getpass("后台密码：")
         if not username or not password or origin_for_page(page) != origin:
