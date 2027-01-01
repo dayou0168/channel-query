@@ -1,20 +1,31 @@
 # TZ 渠道查询机器人
 
-在原渠道查询服务器上新建 Compose 项目 `tz-channel-query`，导入 [docker-compose.tz.yml](../docker-compose.tz.yml)。项目使用独立的 [TZ 镜像](https://github.com/dayou0168/channel-query/actions/runs/53085083740)，不占用主机端口。原 Telegram 容器、数据和镜像标签可以保留。
+在原渠道查询机器人所在服务器上，使用 [Compose 模板](../docker-compose.tz.yml) 创建或更新独立的 `tz-channel-query` 项目。[镜像构建记录](https://github.com/dayou0168/channel-query/actions/runs/53087041150) 包含离线测试与匿名拉取验证。无需在 TZ 服务器增加端口。
 
-**所有能把该机器人加入 TZ 超级群的人都能让该群成员发起查询。** 无需绑定或管理员审批。结果含注册 IP 和账号信息，请控制好机器人的入群范围。
+**任意加入该机器人的 TZ 超级群都可以查询，无需群授权。** 回复会显示账号和注册 IP，请留意入群范围，建议使用只有查询权限的后台账号。
 
 ## 部署
 
-1. 在 TZ 的 BotFather 新建独立机器人，允许加入群组，关闭群隐私模式以便接收普通账号文本。不要复用记账机器人的 Token。
-2. 在 Compose 中设置 `TZ_BOT_API_BASE` 为已有 TZ Bot API 的 HTTPS 根地址，去掉末尾的 `/bot`。设置 `TZ_BOT_TOKEN` 为新 Token。服务使用 `getMe`、`getWebhookInfo`、`getUpdates`、`sendMessage`，沿用已有反向代理。
-3. 将 `CHANNEL_QUERY_MASTER_KEY` 填为原渠道查询服务的主密钥。仅在服务器填写。模板使用原 [面板编排](../docker-compose.baota.yml) 的 `/opt/chaxun-shuiyuan/config` 和 `/opt/chaxun-shuiyuan/data`，如果实际路径不同，只调整冒号左侧路径。两个源目录必须存在。若原实例用环境变量覆盖后台或表格，需在新服务单独填入对应的 `WPPCHAT_BACKEND_URL`、`CHANNEL_QUERY_SHEET_URL`、`CHANNEL_QUERY_SERVICE_ACCOUNT_FILE` 或 `CHANNEL_QUERY_SHEET_CSV_PATH`。
-4. `TZ_OWNER_ID` 留空即可在群内查询。如需宿主私聊查询，填写自己的 TZ 数字 ID。私聊发送 `/id` 可查看本人的 ID。
-5. 保存并启动新项目。在 TZ 超级群发送 `/help`，再发一个已知测试账号核对结果。支持直接发账号、换行或空格分隔的批量账号、`查IP 192.0.2.1`、`/ip 192.0.2.1`。包含特殊字符的账号可用 `查询 账号`。对含有账号的普通消息，机器人会引用原消息回复。
+1. 在 TZ 的 BotFather 创建独立机器人，允许入群，关闭群隐私模式以便接收普通账号文本。已有 TZ 查询机器人可沿用其 Token。同一个 Token 只运行一个实例。
+2. 将模板中的 `TZ_BOT_API_BASE` 设为 TZ 的 HTTPS 根地址，去掉末尾的 `/bot`。填写 `TZ_BOT_TOKEN`，将 `TZ_QUERY_PORTAL` 设为新后台完整的 `https://admin.example.com/#/user/user` 形式的网址，保留引号。新后台模式必须设置此项，留空将启用旧版查询逻辑。
+3. `CHANNEL_QUERY_MASTER_KEY` 使用原渠道查询容器的主密钥。模板按 [原面板编排](../docker-compose.baota.yml) 只读挂载原配置和数据。实际目录不同可修改冒号左边的路径。`/config/telegram_config.json` 应包含 Google 表格链接，如果旧服务用环境变量指定表格或服务账号，在新项目中也设置 `CHANNEL_QUERY_SHEET_URL` 或 `CHANNEL_QUERY_SERVICE_ACCOUNT_FILE`。
+4. `TZ_OWNER_ID` 可留空。如需私聊查询，在这里填自己的 TZ 数字 ID。发送 `/id` 可查看本人的 ID。
+5. 拉取镜像并启动，然后在机器人服务器的终端运行以下命令。
+
+```bash
+docker exec -it tz-channel-query python tz_bot.py --login
+```
+
+核对显示的后台域名，按提示输入新后台用户名、密码和本次 Google 验证码。未启用验证码时直接回车。出现“登录成功”后无需重启。登录过期后重新执行同一命令。密码、验证码和密钥请留在本机。
+
+## 查询
+
+- 超级群内直接发账号，多个账号用换行、逗号或空格分隔。特殊字符可用 `查询 账号`。可先发送 `/help`，然后用已知测试账号核对完整结果。
+- 容器内置浏览器，使用用户列表的正常筛选表单。仅保留用户名完全相同的记录。将该行的“渠道编码”与 Google 表格的“来源编号”匹配，再取紧邻左侧“渠道编码”列作为最终结果。不会使用后台“渠道来源”，也不会读取旧的本地 CSV。一个来源编号对应多个不同结果时标为冲突。
+- `查IP 192.0.2.1` 或 `/ip 192.0.2.1` 使用新后台的注册 IP 精确匹配，返回账号及注册时间，不查询历史登录记录。
 
 ## 数据与排错
 
-- 旧配置和数据目录以只读方式挂载。新服务从 `/config/telegram_config.json` 读取查询设置。启动时将较新的后台登录、令牌和 Google OAuth 加密文件复制到专用 `/state` 卷，续登录结果和轮询进度写入该卷。原服务重新登录后，可重启新容器同步。两个实例仍使用同一后台账号，若后台限制并发登录，需单独配置后台账号。
-- 可先执行 `docker compose -f docker-compose.tz.yml run --rm tz-query --check`，只检查本地配置和 TZ 身份，不拉取群消息，不测试真实查询。Token 不要发到聊天、日志或 GitHub。
-- 若返回 409，检查该 Token 是否被其他进程轮询或已设置 Webhook。若能响应指令但收不到普通账号，检查群隐私设置。若提示后台登录不可用，检查旧配置路径、原主密钥以及原后台登录是否有效。
-- 本版本只运行查询机器人，沿用原来的网页工具管理表格和登录。无需给 TZ 服务器增加端口。停用时停止新 Compose 项目即可。
+- 新后台模式只从旧数据目录同步较新的 Google OAuth 加密文件，原后台登录信息不会用于新站。新后台会话加密存放在独立的 `/state` 卷，轮询进度也保存在该卷。升级保留原项目名和卷。
+- `docker exec tz-channel-query python tz_bot.py --check` 检查配置及 TZ 身份，不消费消息。该命令不验证实际后台及 Google 表格查询。
+- 遇到 409 时检查重复轮询或 Webhook。若指令有效但普通账号无回复，检查群隐私设置。登录无法验证时核对后台域名、验证码、用户列表访问权限以及服务器访问后台的网络。若表格无法读取，核对表格链接、原主密钥和 Google 授权。通过旧网页工具重新授权后重启 TZ 容器以同步。
