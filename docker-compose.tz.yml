@@ -2,7 +2,7 @@ name: tz-channel-query
 
 services:
   tz-query:
-    image: ghcr.io/dayou0168/channel-query:tz-663cd3bb
+    image: ghcr.io/dayou0168/channel-query:tz-016093d2
     container_name: tz-channel-query
     init: true
     shm_size: "512mb"
