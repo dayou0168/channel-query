@@ -231,7 +231,7 @@ class PortalTests(unittest.TestCase):
             <div class="summary-item"><div id="amount">0</div>总注册</div>
             <div class="summary-item">999 今日安卓注册</div>
             <div class="el-pagination__total">共 0 条</div>
-            <table class="el-table__header"><tr><th>注册平台</th><th>渠道编码</th></tr></table>
+            <table class="el-table__header"><thead><tr><th>注册平台</th><th>渠道编码</th></tr></thead></table>
             <table class="el-table__body"><tbody></tbody></table>
             <div id="empty">暂无数据</div>
             <div class="el-pager"><span class="is-active">1</span></div>
@@ -246,7 +246,7 @@ class PortalTests(unittest.TestCase):
                 document.querySelector('.is-active').innerText = n;
                 document.querySelector('#empty').hidden = ok;
                 document.querySelector('#more').disabled = n === 2 || !ok;
-                const tbody = document.querySelector('tbody');
+                const tbody = document.querySelector('.el-table__body tbody');
                 tbody.replaceChildren();
                 if (!ok) return;
                 for (const row of n===1 ? [['苹果','AA'],['安卓','bb']] : [['安卓','aa']]) {
