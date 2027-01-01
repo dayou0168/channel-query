@@ -1,13 +1,13 @@
 # TZ 渠道查询机器人
 
-在原渠道查询机器人所在服务器上，使用 [Compose 模板](../docker-compose.tz.yml) 创建或更新独立的 `tz-channel-query` 项目。[镜像构建记录](https://github.com/dayou0168/channel-query/actions/runs/53087994012) 包含离线测试与匿名拉取验证。无需在 TZ 服务器增加端口。
+在原渠道查询机器人所在服务器上，使用 [Compose 模板](../docker-compose.tz.yml) 创建或更新独立的 `tz-channel-query` 项目。[镜像构建记录](https://github.com/dayou0168/channel-query/actions/runs/53089803868) 包含离线测试与匿名拉取验证。无需在 TZ 服务器增加端口。
 
 **任意加入该机器人的 TZ 超级群都可以查询，无需群授权。** 回复会显示账号和注册 IP，请留意入群范围，建议使用只有会员列表与渠道统计查看权限的后台账号。
 
 ## 部署
 
 1. 在 TZ 的 BotFather 创建独立机器人，允许入群，关闭群隐私模式以便接收普通账号文本。已有 TZ 查询机器人可沿用其 Token。同一个 Token 只运行一个实例。
-2. 将模板中的 `TZ_BOT_API_BASE` 设为 TZ 的 HTTPS 根地址，去掉末尾的 `/bot`。填写 `TZ_BOT_TOKEN`，将 `TZ_QUERY_PORTAL` 设为新后台完整的 `https://admin.example.com/#/user/user` 形式的网址，保留引号。新后台模式必须设置此项，留空将启用旧版查询逻辑。
+2. 将模板中的 `TZ_BOT_API_BASE` 设为 TZ 的 HTTPS 根地址，去掉末尾的 `/bot`。填写 `TZ_BOT_TOKEN`，将 `TZ_QUERY_PORTAL` 设为新后台完整的 `https://admin.example.com/#/login` 形式的登录地址，保留引号。原有 `/#/user/user` 形式也可以继续使用，登录命令始终先打开 `/#/login`，成功后验证会员列表。新后台模式必须设置此项，留空将启用旧版查询逻辑。
 3. `CHANNEL_QUERY_MASTER_KEY` 使用原渠道查询容器的主密钥。模板按 [原面板编排](../docker-compose.baota.yml) 只读挂载原配置和数据。实际目录不同可修改冒号左边的路径。`/config/telegram_config.json` 应包含 Google 表格链接，如果旧服务用环境变量指定表格或服务账号，在新项目中也设置 `CHANNEL_QUERY_SHEET_URL` 或 `CHANNEL_QUERY_SERVICE_ACCOUNT_FILE`。
 4. `TZ_OWNER_ID` 可留空。如需私聊查询，在这里填自己的 TZ 数字 ID。发送 `/id` 可查看本人的 ID。
 5. 拉取镜像并启动，然后在机器人服务器的终端运行以下命令。
@@ -43,4 +43,5 @@ docker exec -it tz-channel-query python tz_bot.py --login
 
 - 新后台模式只从旧数据目录同步较新的 Google OAuth 加密文件，原后台登录信息不会用于新站。新后台会话加密存放在独立的 `/state` 卷，轮询进度也保存在该卷。升级保留原项目名和卷。
 - `docker exec tz-channel-query python tz_bot.py --check` 检查配置及 TZ 身份，不消费消息。该命令不验证实际后台及 Google 表格查询。
+- `TZ getMe HTTP 403` 发生在 TZ 机器人身份验证阶段。机器人以 GET 请求读取身份、Webhook 信息及消息，以 POST 发送消息。只读请求返回 403 时等待 60 秒重试。出现 Cloudflare 验证页提示时，可按日志中的 CF-Ray 核对对应的安全事件。排查时请勿发送含 Token 的网址或完整请求日志。
 - 遇到 409 时检查重复轮询或 Webhook。若指令有效但普通账号无回复，检查群隐私设置。登录无法验证时核对后台域名、验证码、用户列表访问权限以及服务器访问后台的网络。若表格无法读取，核对表格链接、原主密钥和 Google 授权。通过旧网页工具重新授权后重启 TZ 容器以同步。

@@ -2,14 +2,14 @@ name: tz-channel-query
 
 services:
   tz-query:
-    image: ghcr.io/dayou0168/channel-query:tz-016093d2
+    image: ghcr.io/dayou0168/channel-query:tz-59d4e195
     container_name: tz-channel-query
     init: true
     shm_size: "512mb"
     restart: unless-stopped
     environment:
       TZ_BOT_API_BASE: "https://tz.example.com"
-      TZ_QUERY_PORTAL: "https://admin.example.com/#/user/user"
+      TZ_QUERY_PORTAL: "https://admin.example.com/#/login"
       TZ_BOT_TOKEN: "replace_with_new_tz_bot_token"
       CHANNEL_QUERY_MASTER_KEY: "replace_with_existing_master_key"
       TZ_OWNER_ID: ""
