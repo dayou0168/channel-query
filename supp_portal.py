@@ -31,7 +31,7 @@ def origin_for(raw):
     return "https://" + url.netloc
 
 
-def parse_row(cells):
+def parse_row(cells, *, login_ip=False):
     # Keep only fields needed for lookup. Ignore device data, nickname, etc.
     fields = {}
     for cell in cells:
@@ -39,10 +39,12 @@ def parse_row(cells):
             match = re.fullmatch(r"\s*(用户名|注册时间|注册IP|注册地址|渠道编码)\s*[:：]\s*(.*?)\s*", line)
             if match:
                 key, value = match.groups()
+                if login_ip and key not in ("用户名", "注册时间"):
+                    continue
                 if key in fields:
                     raise PortalError("后台列格式异常，已停止匹配。")
                 fields[key] = "" if value in ("-", "--") else value
-    if not fields.get("用户名") or "渠道编码" not in fields or "注册IP" not in fields:
+    if not fields.get("用户名") or (not login_ip and not {"渠道编码", "注册IP"} <= fields.keys()):
         raise PortalError("后台用户列表字段发生变化，请检查页面权限或版本。")
     return fields
 
@@ -235,32 +237,43 @@ def search_action(page, origin, action):
 def search(page, origin, value, ip=False):
     table = ready(page, origin)
     page.wait_for_load_state("networkidle")
-    if ip:
-        field = page.get_by_placeholder("注册IP", exact=True)
-        if not field.is_visible():
-            page.get_by_role("button", name="展开筛选").click()
-    else:
-        field = page.get_by_placeholder(SEARCH, exact=True)
+    field = page.get_by_placeholder("登录IP" if ip else SEARCH, exact=True)
+    if ip and not field.is_visible():
+        raise PortalError("会员管理页面缺少登录IP筛选框。")
     field.fill(value)
     table = search_action(page, origin, page.get_by_role("button", name="搜索", exact=True))
     results, previous = [], set()
-    for _ in range(50):
+    expected = None
+    while True:
+        if ip:
+            # The portal can match login records whose registration and most recent IP differ.
+            pager = page.locator(".el-pagination__total:visible")
+            if field.input_value().strip() != value or pager.count() != 1:
+                raise PortalError("无法核实会员管理登录IP查询条件或总数。")
+            count = re.fullmatch(r"\s*共\s*(\d+)\s*条\s*", pager.inner_text().replace(",", ""))
+            if not count or (expected is not None and int(count[1]) != expected):
+                raise PortalError("登录IP查询条数发生变化，请重试。")
+            expected = int(count[1])
         rows = table.locator("tbody tr.el-table__row")
         if not rows.count():
-            if not results and table.get_by_text(EMPTY, exact=True).is_visible():
+            if not results and not expected and table.get_by_text(EMPTY, exact=True).is_visible():
                 return []
             raise PortalError("后台查询结果尚未就绪。")
-        batch = [parse_row(row.locator("td").all_inner_texts()) for row in rows.all()]
+        batch = [parse_row(row.locator("td").all_inner_texts(), login_ip=ip) for row in rows.all()]
         signature = tuple(row["用户名"] for row in batch)
         if signature in previous:
             raise PortalError("后台翻页异常，请缩小查询范围。")
         previous.add(signature)
         results.extend(batch)
         more = page.get_by_role("button", name="下一页", exact=True)
-        if not more.is_visible() or more.is_disabled():
+        has_more = more.is_visible() and more.is_enabled()
+        if ip and (len(results) > expected or has_more != (len(results) < expected)):
+            raise PortalError("登录IP结果与会员管理总数不一致，请重试。")
+        if not has_more:
             return results
+        if not ip and len(previous) >= 50:
+            raise PortalError("匹配条数过多，请缩小查询范围。")
         table = search_action(page, origin, more)
-    raise PortalError("匹配条数过多，请缩小查询范围。")
 
 
 CHANNEL_INPUT = "请输入渠道编码，一行一个"
@@ -426,12 +439,13 @@ def query(text, settings, is_ip):
                 requested = set(value.splitlines())
                 rows.extend(row for row in batch if row["用户名"] in requested)
                 continue
-            lines.append("相同注册IP：" + bot.html_code(value))
-            exact = [row for row in batch if row["注册IP"] == value]
-            for row in exact:
+            lines.append("登录IP：" + bot.html_code(value))
+            if not batch:
+                lines.append("会员管理未查到符合条件的账号。")
+            for row in batch:
                 lines.append("账号：" + bot.html_code(row["用户名"]))
                 lines.append("注册时间：" + bot.html_text(row.get("注册时间")))
-            lines.extend([f"合计 {len(exact)} 个。", ""])
+            lines.extend([f"合计 {len(batch)} 个。", ""])
         if code and not rows and not sheet[1]:
             counts = channel_counts(instance, origin, session, [text])
             if counts[0]:

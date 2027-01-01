@@ -190,7 +190,7 @@ class Worker:
                 self.api.reply(msg, "请在 TZ 超级群中使用渠道查询。")
             return
         if text in ("/start", "/help"):
-            label = "注册IP" if self.config.get("portal") else "IP"
+            label = "登录IP" if self.config.get("portal") else "IP"
             extra = ("\n直接发渠道编码或来源编号查累计注册，优先识别表格最终编码。"
                      "\n重名时用 查询 账号 或 来源 编号。" if self.config.get("portal") else "")
             self.api.reply(msg, "发送账号，多个用空格、逗号或换行分隔。\n"

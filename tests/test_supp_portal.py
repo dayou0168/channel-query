@@ -107,16 +107,21 @@ class PortalTests(unittest.TestCase):
     def test_browser_search_offline(self):
         fixture = """<!doctype html><meta charset="utf-8">
           <textarea placeholder="单个模糊搜索，多个可换行粘贴"></textarea>
-          <button onclick="document.querySelector('input').hidden=false">展开筛选</button>
           <input placeholder="注册IP" hidden>
+          <input placeholder="登录IP">
+          <div class="el-pagination__total">共 0 条</div>
           <button onclick="lookup()">搜索</button>
           <div class="member-account-table"><table><tbody></tbody></table>
           <div class="el-table__empty-text">没有符合条件的账号</div></div>
-          <button aria-disabled="true" aria-label="下一页">Next</button>
+          <button id="more" disabled aria-label="下一页" onclick="lookup(2)">Next</button>
           <script>
-          async function lookup() {
-            const key = document.querySelector('input').value || document.querySelector('textarea').value;
-            const rows = await (await fetch('/fixture?q='+encodeURIComponent(key))).json();
+          async function lookup(n=1) {
+            const ip = document.querySelector('input[placeholder="登录IP"]').value;
+            const key = ip || document.querySelector('textarea').value;
+            const rows = await (await fetch('/fixture?page='+n+'&q='+encodeURIComponent(key))).json();
+            const total = ip === '192.0.2.2' ? 2 : ip === '192.0.2.3' ? 9 : rows.length;
+            document.querySelector('.el-pagination__total').innerText = '共 '+total+' 条';
+            document.querySelector('#more').disabled = !(ip === '192.0.2.2' && n === 1);
             document.querySelector('.el-table__empty-text').hidden = rows.length > 0;
             const tbody = document.querySelector('tbody');
             tbody.replaceChildren();
@@ -131,7 +136,11 @@ class PortalTests(unittest.TestCase):
         def respond(route):
             url = route.request.url
             if "/fixture?" in url:
-                route.fulfill(json=[ROW] if url.endswith(("=alice", "=192.0.2.1")) else [])
+                if url.endswith(("=192.0.2.2", "=192.0.2.3")):
+                    username = "first" if "page=1&" in url else "second"
+                    route.fulfill(json=[[f"用户名:{username}", "注册时间:2026-01-02\n注册IP:192.0.2.8\n最近IP:192.0.2.7"]])
+                else:
+                    route.fulfill(json=[ROW] if url.endswith("=alice") else [])
             elif url.startswith(ORIGIN + "/"):
                 route.fulfill(content_type="text/html; charset=utf-8", body=fixture)
             else:
@@ -146,7 +155,39 @@ class PortalTests(unittest.TestCase):
             rows = portal.search(page, ORIGIN, "alice")
             self.assertEqual(rows, [portal.parse_row(ROW)])
             self.assertEqual(portal.search(page, ORIGIN, "missing"), [])
-            self.assertEqual(portal.search(page, ORIGIN, "192.0.2.1", True), rows)
+            page = portal.open_page(wrapped, ORIGIN)
+            results = portal.search(page, ORIGIN, "192.0.2.2", True)
+            self.assertEqual([row["用户名"] for row in results], ["first", "second"])
+            self.assertEqual(page.get_by_placeholder("注册IP", exact=True).input_value(), "")
+            self.assertEqual(portal.search(page, ORIGIN, "192.0.2.1", True), [])
+            with self.assertRaisesRegex(portal.PortalError, "总数不一致"):
+                portal.search(page, ORIGIN, "192.0.2.3", True)
+
+    def test_login_ip_reply_keeps_portal_matches(self):
+        settings = {"portal": ORIGIN}
+        matches = [{"用户名": "alice", "注册时间": "2026-05-07", "注册IP": "192.0.2.8",
+                    "最近IP": "192.0.2.7"}, {"用户名": "bob", "注册时间": "2026-05-08"}]
+        api = Mock(bot_id=120)
+        worker = tz.Worker(api, 0, settings, self.path)
+        msg = {"chat": {"type": "supergroup", "id": -1000000000033},
+               "message_id": 7, "from": {"id": 77}}
+        with patch.object(portal, "read_session", return_value={}), \
+                patch.object(portal, "browser", return_value=nullcontext(Mock())), \
+                patch.object(portal, "open_page"), \
+                patch.object(portal, "channel_map") as sheet, \
+                patch.object(portal, "search", return_value=matches) as search:
+            for text in ("192.0.2.2", "查IP 192.0.2.2", "/ip 192.0.2.2"):
+                worker.handle(dict(msg, text=text))
+                self.assertEqual(search.call_args.args[-2:], ("192.0.2.2", True))
+                result = api.reply.call_args.args[1]
+                for value in ("登录IP", "192.0.2.2", "alice", "bob", "2026-05-07", "合计 2 个"):
+                    self.assertIn(value, result)
+                self.assertNotIn("192.0.2.8", result)
+                self.assertNotIn("192.0.2.7", result)
+            search.return_value = []
+            worker.handle(dict(msg, text="192.0.2.2"))
+            self.assertIn("合计 0 个", api.reply.call_args.args[1])
+            sheet.assert_not_called()
 
     @unittest.skipUnless(importlib.util.find_spec("playwright"), "Runs in the TZ image")
     def test_reopen_after_interactive_login(self):
