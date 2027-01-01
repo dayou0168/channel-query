@@ -16,8 +16,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      IMAGE: ghcr.io/dayou0168/channel-query:tz-4e9fc6e3
-      SOURCE: 4e9fc6e37813cce9d46830f6f0d61fef1adfc43e
+      IMAGE: ghcr.io/dayou0168/channel-query:tz-2655d4c0
+      SOURCE: 2655d4c05752774b47449475ad99e6a65b3bf319
     steps:
       - uses: actions/checkout@v4
         with:
