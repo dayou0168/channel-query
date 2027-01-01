@@ -16,8 +16,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      IMAGE: ghcr.io/dayou0168/channel-query:tz-35b24d79
-      SOURCE: 35b24d7944e92ffb78ec9fbe33d1214f1aabe6e6
+      IMAGE: ghcr.io/dayou0168/channel-query:tz-663cd3bb
+      SOURCE: 663cd3bbdd4ba88a2c6473c162267dde68930669
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,7 +33,7 @@ jobs:
             --label "org.opencontainers.image.revision=$SOURCE" \
             -t "$IMAGE" .
           docker run --rm --network none "$IMAGE" --help
-          docker run --rm --network none --entrypoint python "$IMAGE" -m py_compile channel_query_app.py telegram_bot.py tz_bot.py
+          docker run --rm --network none --entrypoint python "$IMAGE" -m py_compile channel_query_app.py telegram_bot.py tz_bot.py supp_portal.py
           docker run --rm --network none --entrypoint python -v "$PWD/tests:/app/tests:ro" "$IMAGE" -m unittest discover -s tests -v
 
       - name: Publish only the TZ tag
