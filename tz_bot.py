@@ -14,6 +14,7 @@ from pathlib import Path
 
 import channel_query_app as core
 import telegram_bot as queries
+import supp_portal
 
 
 class TZError(RuntimeError):
@@ -85,16 +86,21 @@ def load_settings(path: Path, source: Path, state: Path, token: str):
     config = queries.load_config(str(path))
     if token == config.get("telegram_bot_token"):
         raise TZError("TZ 机器人必须使用独立 Token。")
-    # Pass only query settings into the existing query functions.
+    portal = os.getenv("TZ_QUERY_PORTAL", "").strip()
     settings = {key: config[key] for key in (
         "backend_base", "backend_token", "sheet_url", "sheet_csv_path",
         "sheet_csv_encoding", "service_account_file", "ip_query_limit",
     ) if key in config}
+    names = (".backend_token.enc", ".backend_login.enc", ".google_oauth_token.enc")
+    if portal:
+        settings = {k: config[k] for k in ("sheet_url", "service_account_file") if k in config}
+        settings["portal"] = supp_portal.origin_for(portal)
+        names = (".google_oauth_token.enc",)
     if source.resolve() == state.resolve():
         raise TZError("TZ 工作目录必须与旧版数据目录分开。")
     # Copy only encrypted state, never the old bot's chats or login draft.
     # A newer login saved via the existing web app is imported on restart.
-    for name in (".backend_token.enc", ".backend_login.enc", ".google_oauth_token.enc"):
+    for name in names:
         src, dst = source / name, state / name
         if src.is_symlink() or not src.is_file():
             continue
@@ -106,7 +112,7 @@ def load_settings(path: Path, source: Path, state: Path, token: str):
         tmp = dst.with_suffix(".tmp")
         tmp.write_bytes(data)
         tmp.replace(dst)
-    if not settings.get("backend_token") and not core.read_saved_backend_token():
+    if not portal and not settings.get("backend_token") and not core.read_saved_backend_token():
         raise TZError("后台登录不可用，请核对原主密钥、数据目录及后台登录状态。")
     return settings
 
@@ -152,8 +158,9 @@ class Worker:
                 self.api.reply(msg, "请在 TZ 超级群中使用渠道查询。")
             return
         if text in ("/start", "/help"):
-            self.api.reply(msg, "发送 WPPChat 账号，多个用空格、逗号或换行分隔。\n"
-                                "同 IP 查询可发 <code>查IP 192.0.2.1</code>。")
+            label = "注册IP" if self.config.get("portal") else "IP"
+            self.api.reply(msg, "发送账号，多个用空格、逗号或换行分隔。\n"
+                                f"同{label}查询可发 <code>查IP 192.0.2.1</code>。")
             return
         if queries.is_ip_command(text) or queries.parse_ip_query(text):
             query = queries.query_ip_text
@@ -165,7 +172,12 @@ class Worker:
                 return
             query = queries.query_text
         try:
-            result = query(text, self.config)
+            if self.config.get("portal"):
+                result = supp_portal.query(text, self.config, query is queries.query_ip_text)
+            else:
+                result = query(text, self.config)
+        except supp_portal.PortalError as exc:
+            result = str(exc)
         except Exception as exc:
             print(f"渠道查询失败 ({type(exc).__name__})，请检查后台登录和渠道表。", file=sys.stderr)
             result = "查询失败，请联系宿主检查后台登录和渠道表。"
@@ -193,8 +205,18 @@ class Worker:
 def main():
     parser = argparse.ArgumentParser(description="TZ 渠道查询")
     parser.add_argument("--check", action="store_true", help="校验配置和机器人身份，不消费消息")
+    parser.add_argument("--login", action="store_true", help="交互登录新后台并验证会话")
     args = parser.parse_args()
     os.umask(0o077)
+    if args.login:
+        origin = supp_portal.origin_for(os.getenv("TZ_QUERY_PORTAL", ""))
+        try:
+            supp_portal.login(origin, core.DATA_DIR / ".tz_portal.enc")
+        except supp_portal.PortalError:
+            raise
+        except Exception as exc:
+            raise TZError(f"后台登录或会话验证失败 ({type(exc).__name__})，请检查地址、账号、验证码和权限。") from None
+        return
     token = os.getenv("TZ_BOT_TOKEN", "").strip()
     api = TZ(os.getenv("TZ_BOT_API_BASE", ""), token)
     owner = os.getenv("TZ_OWNER_ID", "").strip()
@@ -204,6 +226,8 @@ def main():
     settings = load_settings(Path("/config/telegram_config.json"), Path("/data"), core.DATA_DIR, token)
     api.check(owner)
     print(f"TZ 渠道查询已连接 @{api.username}，ID {api.bot_id}", flush=True)
+    if settings.get("portal") and not (core.DATA_DIR / ".tz_portal.enc").is_file():
+        print("请在容器中执行 python tz_bot.py --login 登录新后台。", flush=True)
     if args.check:
         return
     worker = Worker(api, owner, settings, core.DATA_DIR)
@@ -221,7 +245,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except TZError as exc:
+    except (TZError, supp_portal.PortalError) as exc:
         sys.exit(str(exc))
     except Exception as exc:
         sys.exit(f"TZ 启动或轮询异常 ({type(exc).__name__})，请检查配置和挂载目录。")
