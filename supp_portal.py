@@ -56,7 +56,7 @@ def format_results(accounts, rows, mapping, sheet_status=""):
         matches = by_name.get(name, [])
         row = matches[0] if len(matches) == 1 else {}
         source = core.normalize_source(row.get("渠道编码"))
-        channel = mapping.get(source) if source else None
+        channel = mapping.get(source.casefold()) if source else None
         if not matches:
             status = "后台未查到该账号"
         elif len(matches) > 1:
@@ -65,7 +65,7 @@ def format_results(accounts, rows, mapping, sheet_status=""):
             status = "后台渠道编码为空"
         elif sheet_status:
             status = sheet_status
-        elif source in mapping and channel is None:
+        elif source.casefold() in mapping and channel is None:
             status = "来源编号对应多个渠道，未匹配"
         elif not channel:
             status = "来源未映射"
@@ -95,7 +95,7 @@ def sheet_mapping(rows):
             for item in rows[index + 1:]:
                 if len(item) <= col:
                     continue
-                key = core.normalize_source(item[col])
+                key = core.normalize_source(item[col]).casefold()
                 channel = str(item[col - 1]).strip()
                 if key and channel and channel != "-":
                     if key in mapping and mapping[key] != channel:
@@ -215,7 +215,7 @@ def read_session(origin, state_file):
     return data["session"]
 
 
-def search_action(page, origin, action):
+def click_and_wait(page, action):
     # Wait for the search to finish before looking at the table. Never use a stale result.
     with page.expect_request_finished(predicate=lambda r: r.resource_type in ("fetch", "xhr")
                                       and r.method != "OPTIONS") as completed:
@@ -224,6 +224,10 @@ def search_action(page, origin, action):
     if response is None or not response.ok:
         raise PortalError("后台查询未成功，请检查登录状态和权限。")
     page.wait_for_load_state("networkidle")
+
+
+def search_action(page, origin, action):
+    click_and_wait(page, action)
     return ready(page, origin)
 
 
@@ -258,14 +262,160 @@ def search(page, origin, value, ip=False):
     raise PortalError("匹配条数过多，请缩小查询范围。")
 
 
+CHANNEL_INPUT = "请输入渠道编码，一行一个"
+STATS_MISMATCH = "渠道统计数据不完整或发生了变化，请稍后重试。"
+
+
+def resolve_channel(code, mapping):
+    # Prefer the final label over a source with the same spelling.
+    destinations = {name for name in mapping.values() if name and name.casefold() == code.casefold()}
+    if len(destinations) > 1:
+        raise PortalError("表格中有大小写不同的同名渠道，请核对渠道编码。")
+    if destinations:
+        return [source for source, name in mapping.items() if name in destinations]
+    return [code] if code.casefold() in mapping else []
+
+
+def stats_ready(page, origin):
+    if origin_for_page(page) != origin or page.locator("input[type=password]").first.is_visible():
+        raise PortalError(LOGIN_REQUIRED)
+    page.get_by_placeholder(CHANNEL_INPUT, exact=True).wait_for(state="visible")
+    page.wait_for_load_state("networkidle")
+    page.locator(".el-loading-mask:visible").first.wait_for(state="hidden")
+    if page.locator(".el-message--error:visible").count():
+        raise PortalError("渠道统计查询失败，请检查后台权限。")
+    for label in ("选择开始时间", "选择结束时间"):
+        if page.locator(f'input[placeholder="{label}"]:visible').input_value().strip():
+            raise PortalError("无法确认累计注册日期范围。")
+
+
+def stats_count(page):
+    card = page.locator(".summary-item:visible").filter(has_text="总注册").inner_text()
+    pager = page.locator(".el-pagination__total:visible").inner_text()
+    total = re.fullmatch(r"\s*(\d+)\s*总注册\s*", card.replace(",", ""))
+    count = re.fullmatch(r"\s*共\s*(\d+)\s*条\s*", pager.replace(",", ""))
+    if not total or not count or int(total[1]) != int(count[1]):
+        raise PortalError(STATS_MISMATCH)
+    return int(total[1])
+
+
+def count_platforms(items, allowed):
+    total = android = apple = 0
+    for source, platform in items:
+        if source.strip().casefold() not in allowed:
+            # A partial channel match must never contribute to a result.
+            continue
+        total += 1
+        platform = platform.strip().casefold()
+        android += platform in ("安卓", "android")
+        apple += platform in ("苹果", "ios")
+    return total, android, apple
+
+
+def fetch_counts(page, origin, sources):
+    allowed = {source.casefold() for source in sources}
+    field = page.get_by_placeholder(CHANNEL_INPUT, exact=True)
+    field.fill("\n".join(sources))
+    click_and_wait(page, page.get_by_role("button", name="搜索", exact=True))
+    stats_ready(page, origin)
+    total = stats_count(page)
+    if not total:
+        if not page.get_by_text("暂无数据", exact=True).first.is_visible():
+            raise PortalError(STATS_MISMATCH)
+        return 0, 0, 0
+    size = page.locator(".el-pagination__sizes:visible")
+    if total > 10 and size.is_visible() and "100条/页" not in size.inner_text():
+        size.click()
+        click_and_wait(page, page.get_by_role("option", name="100条/页", exact=True))
+        stats_ready(page, origin)
+    headings = [h.strip() for h in page.locator("table.el-table__header:visible th").all_inner_texts()]
+    if headings.count("渠道编码") != 1 or headings.count("注册平台") != 1:
+        raise PortalError("渠道统计页缺少渠道编码或注册平台。")
+    columns = [headings.index(k) for k in ("渠道编码", "注册平台")]
+    seen = number = 0
+    counts = [0, 0, 0]
+    while seen < total:
+        number += 1
+        current = page.locator(".el-pager .is-active:visible")
+        if stats_count(page) != total or (current.is_visible() and current.inner_text().strip() != str(number)):
+            raise PortalError(STATS_MISMATCH)
+        # Only return these two visible columns to Python. No account details are retained.
+        items = page.locator("table.el-table__body:visible tr.el-table__row").evaluate_all(
+            "(rows, cols) => rows.map(row => cols.map(i => row.cells[i].innerText))", columns)
+        if not items or any(not code.strip() for code, _ in items):
+            raise PortalError(STATS_MISMATCH)
+        seen += len(items)
+        increment = count_platforms(items, allowed)
+        counts = [a + b for a, b in zip(counts, increment)]
+        more = page.get_by_role("button", name="下一页", exact=True)
+        if seen >= total:
+            if seen != total or (more.is_visible() and more.is_enabled()):
+                raise PortalError(STATS_MISMATCH)
+            return tuple(counts)
+        if not current.is_visible() or not more.is_visible() or more.is_disabled():
+            raise PortalError(STATS_MISMATCH)
+        click_and_wait(page, more)
+        stats_ready(page, origin)
+
+
+def channel_counts(instance, origin, session, sources):
+    context = instance.new_context(locale="zh-CN", storage_state=session,
+                                   viewport={"width": 1800, "height": 1050})
+    try:
+        page = context.new_page()
+        page.set_default_timeout(20000)
+        page.goto(origin + "/#/channel-stats", wait_until="domcontentloaded", timeout=45000)
+        page.locator('textarea[placeholder="' + CHANNEL_INPUT + '"], input[type=password]').first.wait_for()
+        stats_ready(page, origin)
+        counts = [0, 0, 0]
+        for offset in range(0, len(sources), 50):
+            result = fetch_counts(page, origin, sources[offset:offset + 50])
+            counts = [a + b for a, b in zip(counts, result)]
+        return tuple(counts)
+    finally:
+        context.close()
+
+
+def format_stats(code, counts):
+    total, android, apple = counts
+    lines = [f"渠道编码：{bot.html_code(code)}", f"总下载量（累计注册）：{total}",
+             f"安卓：{android}", f"苹果：{apple}"]
+    if total > android + apple:
+        lines.append(f"其他平台：{total - android - apple}")
+    return "\n".join(lines)
+
+
 def query(text, settings, is_ip):
     origin = settings["portal"]
+    mode = "auto"
+    if not is_ip and text.startswith(("查询 ", "/query ", "渠道 ", "来源 ")):
+        prefix, text = text.split(maxsplit=1)
+        mode = {"渠道": "channel", "来源": "source"}.get(prefix, "account")
     keys = bot.parse_ip_query(text) if is_ip else core.parse_accounts(text)
     if not keys:
         return "请检查账号或 IPv4 地址格式。"
     session = read_session(origin, core.DATA_DIR / ".tz_portal.enc")
     lines, rows = [], []
+    sheet = None
+    code = not is_ip and mode != "account" and len(keys) == 1 and keys[0] == text
+    if mode in ("channel", "source") and not code:
+        return "请发送单个渠道编码或来源编号。"
+    sources = []
+    if code:
+        if mode == "source":
+            sources = [text]
+        else:
+            sheet = channel_map(settings)
+            sources = resolve_channel(text, sheet[0])
+            if mode == "channel" and not sources:
+                if sheet[1]:
+                    return sheet[1]
+                sources = [text]
+        if not sources and re.search(r"[\u4e00-\u9fff]", text):
+            return ""
     with browser() as instance:
+        if sources:
+            return format_stats(text, channel_counts(instance, origin, session, sources))
         batches = keys if is_ip else ["\n".join(keys[i:i+50]) for i in range(0, len(keys), 50)]
         for value in batches:
             page = open_page(instance, origin, session)
@@ -281,8 +431,12 @@ def query(text, settings, is_ip):
                 lines.append("账号：" + bot.html_code(row["用户名"]))
                 lines.append("注册时间：" + bot.html_text(row.get("注册时间")))
             lines.extend([f"合计 {len(exact)} 个。", ""])
+        if code and not rows and not sheet[1]:
+            counts = channel_counts(instance, origin, session, [text])
+            if counts[0]:
+                return format_stats(text, counts)
     if is_ip:
         return "\n".join(lines).strip()
     if not any(row.get("渠道编码") for row in rows):
         return format_results(keys, rows, {})
-    return format_results(keys, rows, *channel_map(settings))
+    return format_results(keys, rows, *(sheet or channel_map(settings)))

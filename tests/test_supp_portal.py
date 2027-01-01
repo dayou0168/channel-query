@@ -54,8 +54,8 @@ class PortalTests(unittest.TestCase):
                 patch.object(portal.core, "load_sheet_with_google_oauth", side_effect=[
                     SHEET, SHEET[:2] + [["UPDATED", "0000A00"]]]) as read:
             settings = {"sheet_url": "example", "sheet_csv_path": "unused"}
-            self.assertEqual(portal.channel_map(settings)[0]["0000A00"], "FINAL&01")
-            self.assertEqual(portal.channel_map(settings)[0]["0000A00"], "UPDATED")
+            self.assertEqual(portal.channel_map(settings)[0]["0000a00"], "FINAL&01")
+            self.assertEqual(portal.channel_map(settings)[0]["0000a00"], "UPDATED")
             self.assertEqual(read.call_count, 2)
 
     def test_no_legacy_credentials_and_no_group_gate(self):
@@ -190,3 +190,80 @@ class PortalTests(unittest.TestCase):
                 restored = portal.read_session(ORIGIN, state)
                 self.assertEqual(restored["origins"][0]["localStorage"][0]["value"], "ok")
                 self.assertNotIn("123456", json.dumps(restored))
+
+    def test_channel_labels_win_and_sources_deduplicate(self):
+        mapping = portal.sheet_mapping([["渠道编码", "来源编号"], ["D1", "001A"],
+                                        ["D1", "001a"], ["D1", "002B"], ["other", "D1"]])
+        self.assertEqual(portal.resolve_channel("d1", mapping), ["001a", "002b"])
+        self.assertEqual(portal.resolve_channel("001A", mapping), ["001A"])
+        self.assertEqual(portal.resolve_channel("001", mapping), [])
+        with patch.object(portal, "browser", return_value=nullcontext(Mock())), \
+                patch.object(portal, "read_session", return_value={}), \
+                patch.object(portal, "channel_map", return_value=(mapping, "")), \
+                patch.object(portal, "channel_counts", return_value=(12, 7, 4)) as count, \
+                patch.object(portal, "open_page"), \
+                patch.object(portal, "search", return_value=[]) as search:
+            settings = {"portal": ORIGIN}
+            ans = portal.query("D1", settings, False)
+            self.assertEqual(count.call_args.args[-1], ["001a", "002b"])
+            for part in ("累计注册）：12", "安卓：7", "苹果：4", "其他平台：1"):
+                self.assertIn(part, ans)
+            portal.query("来源 D1", settings, False)
+            self.assertEqual(count.call_args.args[-1], ["D1"])
+            search.assert_not_called()
+            self.assertIn("未查到该账号", portal.query("查询 D1", settings, False))
+            search.assert_called_once()
+            self.assertEqual(count.call_count, 2)
+            self.assertIn("累计注册", portal.query("raw01", settings, False))
+
+    def test_platforms_are_counted_only_for_exact_channels(self):
+        items = [("abc", "安卓"), ("ABC", "苹果"), ("abcd", "安卓"), ("ABc", "其他")]
+        self.assertEqual(portal.count_platforms(items, {"abc"}), (3, 1, 1))
+        self.assertEqual(portal.count_platforms(items, {"a"}), (0, 0, 0))
+        self.assertNotIn("其他平台", portal.format_stats("A", (0, 0, 0)))
+
+    @unittest.skipUnless(importlib.util.find_spec("playwright"), "Runs in the TZ image")
+    def test_statistics_pagination_and_zero(self):
+        html = """<!doctype html><meta charset="utf-8">
+            <textarea placeholder="请输入渠道编码，一行一个"></textarea>
+            <input placeholder="选择开始时间"><input placeholder="选择结束时间">
+            <button onclick="lookup(1)">搜索</button>
+            <div class="summary-item"><div id="amount">0</div>总注册</div>
+            <div class="summary-item">999 今日安卓注册</div>
+            <div class="el-pagination__total">共 0 条</div>
+            <table class="el-table__header"><tr><th>注册平台</th><th>渠道编码</th></tr></table>
+            <table class="el-table__body"><tbody></tbody></table>
+            <div id="empty">暂无数据</div>
+            <div class="el-pager"><span class="is-active">1</span></div>
+            <button id="more" aria-label="下一页" onclick="lookup(2)">Next</button>
+            <script>
+            async function lookup(n) {
+                await fetch('/counts?n='+n);
+                const ok = document.querySelector('textarea').value === 'aa\\nbb';
+                const total = ok ? 3 : 0;
+                document.querySelector('#amount').innerText = total;
+                document.querySelector('.el-pagination__total').innerText = '共 '+total+' 条';
+                document.querySelector('.is-active').innerText = n;
+                document.querySelector('#empty').hidden = ok;
+                document.querySelector('#more').disabled = n === 2 || !ok;
+                const tbody = document.querySelector('tbody');
+                tbody.replaceChildren();
+                if (!ok) return;
+                for (const row of n===1 ? [['苹果','AA'],['安卓','bb']] : [['安卓','aa']]) {
+                    const tr = tbody.insertRow();
+                    tr.className = 'el-table__row';
+                    for(const cell of row) tr.insertCell().innerText = cell;
+                }
+            }
+            </script>"""
+        with portal.browser() as instance:
+            def fake_context(**kwargs):
+                context = instance.new_context(**kwargs)
+                context.route("**/*", lambda route: route.fulfill(
+                    content_type="text/html; charset=utf-8", body=html))
+                return context
+
+            wrapped = Mock()
+            wrapped.new_context.side_effect = fake_context
+            self.assertEqual(portal.channel_counts(wrapped, ORIGIN, None, ["aa", "bb"]), (3, 2, 1))
+            self.assertEqual(portal.channel_counts(wrapped, ORIGIN, None, ["absent"]), (0, 0, 0))

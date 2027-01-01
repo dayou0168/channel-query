@@ -159,17 +159,22 @@ class Worker:
             return
         if text in ("/start", "/help"):
             label = "注册IP" if self.config.get("portal") else "IP"
+            extra = ("\n直接发渠道编码或来源编号查累计注册，优先识别表格最终编码。"
+                     "\n重名时用 查询 账号 或 来源 编号。" if self.config.get("portal") else "")
             self.api.reply(msg, "发送账号，多个用空格、逗号或换行分隔。\n"
-                                f"同{label}查询可发 <code>查IP 192.0.2.1</code>。")
+                                f"同{label}查询可发 <code>查IP 192.0.2.1</code>。" + extra)
             return
         if queries.is_ip_command(text) or queries.parse_ip_query(text):
             query = queries.query_ip_text
         else:
             # Ignore ledger commands, other bots and ordinary conversation.
-            if text.startswith(("查询 ", "/query ")):
+            if self.config.get("portal") and text.startswith(("查询 ", "/query ", "渠道 ", "来源 ")):
+                pass
+            elif text.startswith(("查询 ", "/query ")):
                 text = text.split(maxsplit=1)[1]
             elif not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.,，;；@\-\s]*", text):
-                return
+                if not self.config.get("portal") or not re.fullmatch(r"[\w.-]*[0-9][\w.-]*", text):
+                    return
             query = queries.query_text
         try:
             if self.config.get("portal"):
@@ -181,7 +186,8 @@ class Worker:
         except Exception as exc:
             print(f"渠道查询失败 ({type(exc).__name__})，请检查后台登录和渠道表。", file=sys.stderr)
             result = "查询失败，请联系宿主检查后台登录和渠道表。"
-        self.api.reply(msg, result)
+        if result:
+            self.api.reply(msg, result)
 
     def poll(self):
         updates = self.api.call("getUpdates", offset=self.offset, timeout=30, allowed_updates=["message"])
