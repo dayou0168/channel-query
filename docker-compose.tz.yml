@@ -1,0 +1,24 @@
+name: tz-channel-query
+
+services:
+  tz-query:
+    image: ghcr.io/dayou0168/channel-query:tz-35b24d79
+    restart: unless-stopped
+    environment:
+      TZ_BOT_API_BASE: "https://tz.example.com"
+      TZ_BOT_TOKEN: "replace_with_new_tz_bot_token"
+      CHANNEL_QUERY_MASTER_KEY: "replace_with_existing_master_key"
+      TZ_OWNER_ID: ""
+      CHANNEL_QUERY_DATA_DIR: /state
+    volumes:
+      - /opt/chaxun-shuiyuan/config:/config:ro
+      - /opt/chaxun-shuiyuan/data:/data:ro
+      - tz_state:/state
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  tz_state:
