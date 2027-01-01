@@ -1,5 +1,7 @@
 """Synthetic inputs only. The container runs these tests with --network none."""
 import importlib.util
+import io
+from contextlib import nullcontext
 import json
 import os
 import tempfile
@@ -139,3 +141,52 @@ class PortalTests(unittest.TestCase):
             self.assertEqual(rows, [portal.parse_row(ROW)])
             self.assertEqual(portal.search(page, ORIGIN, "missing"), [])
             self.assertEqual(portal.search(page, ORIGIN, "192.0.2.1", True), rows)
+
+    @unittest.skipUnless(importlib.util.find_spec("playwright"), "Runs in the TZ image")
+    def test_reopen_after_interactive_login(self):
+        html = """<!doctype html><meta charset="utf-8">
+          <div id="form">
+            <input placeholder="用户名"><input type="password">
+            <input placeholder="Google 验证码（所属分组开启时填写）">
+            <button onclick="signin()">登录</button>
+          </div>
+          <script>
+          function signin() {
+            const fields = document.querySelectorAll("input");
+            if (Array.from(fields, e => e.value).join(",") === "demo,example,123456") {
+                localStorage.setItem("fixture", "ok");
+                render();
+            }
+          }
+          function render() {
+            if (localStorage.getItem("fixture") === "ok") {
+              document.getElementById("form").innerHTML =
+                '<textarea placeholder="单个模糊搜索，多个可换行粘贴"></textarea>' +
+                '<div class="member-account-table"><div class="el-table__empty-text">' +
+                '没有符合条件的账号</div></div>';
+            }
+          }
+          render();
+          </script>"""
+        state = self.path / "session.enc"
+        key = Fernet.generate_key().decode()
+        with portal.browser() as instance:
+            def context_for_test(**kwargs):
+                context = instance.new_context(**kwargs)
+                context.route("**/*", lambda route: route.fulfill(
+                    content_type="text/html; charset=utf-8", body=html))
+                return context
+
+            wrapped = Mock()
+            wrapped.new_context.side_effect = context_for_test
+            with patch.object(portal, "browser", return_value=nullcontext(wrapped)), \
+                    patch.dict(os.environ, {"CHANNEL_QUERY_MASTER_KEY": key}), \
+                    patch("sys.stdin.isatty", return_value=True), \
+                    patch("builtins.input", return_value="demo"), \
+                    patch("getpass.getpass", side_effect=["example", "123456"]), \
+                    patch("sys.stdout", new_callable=io.StringIO):
+                portal.login(ORIGIN, state)
+                self.assertEqual(wrapped.new_context.call_count, 2)
+                restored = portal.read_session(ORIGIN, state)
+                self.assertEqual(restored["origins"][0]["localStorage"][0]["value"], "ok")
+                self.assertNotIn("123456", json.dumps(restored))

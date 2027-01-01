@@ -217,10 +217,11 @@ def read_session(origin, state_file):
 
 def search_action(page, origin, action):
     # Wait for the search to finish before looking at the table. Never use a stale result.
-    with page.expect_response(lambda r: r.request.resource_type in ("fetch", "xhr")
-                              and r.request.method != "OPTIONS") as response:
+    with page.expect_request_finished(predicate=lambda r: r.resource_type in ("fetch", "xhr")
+                                      and r.method != "OPTIONS") as completed:
         action.click()
-    if not response.value.ok or response.value.finished():
+    response = completed.value.response()
+    if response is None or not response.ok:
         raise PortalError("后台查询未成功，请检查登录状态和权限。")
     page.wait_for_load_state("networkidle")
     return ready(page, origin)
