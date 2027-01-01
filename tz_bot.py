@@ -25,6 +25,25 @@ class Retry(TZError):
     pass
 
 
+class Forbidden(TZError):
+    """An HTTP 403 on a read-only API request. Never replay a send."""
+
+
+def forbidden_hint(headers):
+    headers = {k.lower(): v for k, v in (headers or {}).items()}
+    ray = headers.get("cf-ray", "")
+    detail = "请检查反代或访问规则"
+    if headers.get("cf-mitigated", "").lower() == "challenge":
+        detail = "Cloudflare 验证页"
+    elif "text/html" in headers.get("content-type", "").lower():
+        detail = "收到 HTML 拒绝页面，请检查反代或访问规则"
+    elif "application/json" in headers.get("content-type", "").lower():
+        detail = "收到 JSON 拒绝响应，请检查 API 权限或访问规则"
+    if re.fullmatch(r"[a-fA-F0-9]{12,32}(?:-[a-zA-Z]{3})?", ray):
+        detail += f"，CF-Ray={ray}"
+    return detail
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -47,15 +66,28 @@ class TZ:
         self.username = ""
 
     def call(self, method, **params):
-        request = urllib.request.Request(
-            self.prefix + method, data=json.dumps(params).encode(),
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
-        )
+        url = self.prefix + method
+        headers = {"Accept": "application/json", "User-Agent": "TZ-Channel-Query/1.0",
+                   "Cache-Control": "no-store, no-cache"}
+        read_only = method in {"getMe", "getWebhookInfo", "getUpdates"}
+        data = None
+        if read_only:
+            if params:
+                url += "?" + urllib.parse.urlencode({
+                    key: json.dumps(value, separators=(",", ":")) for key, value in params.items()
+                })
+        else:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(params).encode()
+        request = urllib.request.Request(url, data=data, headers=headers)
         try:
             with self.http.open(request, timeout=50) as response:
                 body = json.load(response)
         except urllib.error.HTTPError as exc:
             exc.close()
+            if exc.code == 403:
+                error = Forbidden if read_only else TZError
+                raise error(f"TZ {method} HTTP 403，{forbidden_hint(exc.headers)}") from None
             error = Retry if exc.code == 429 or exc.code >= 500 else TZError
             hint = {401: "，请检查 TZ Token", 409: "，请检查重复轮询或 Webhook"}.get(exc.code, "")
             raise error(f"TZ {method} HTTP {exc.code}{hint}") from None
@@ -208,6 +240,18 @@ class Worker:
             self.save()
 
 
+def check_identity(api, owner, once):
+    while True:
+        try:
+            api.check(owner)
+            return
+        except Forbidden as exc:
+            if once:
+                raise
+            print(f"{exc}，60 秒后重试。", file=sys.stderr)
+            time.sleep(60)
+
+
 def main():
     parser = argparse.ArgumentParser(description="TZ 渠道查询")
     parser.add_argument("--check", action="store_true", help="校验配置和机器人身份，不消费消息")
@@ -230,7 +274,7 @@ def main():
         raise TZError("TZ_OWNER_ID 请填你的 TZ 数字 ID。")
     owner = int(owner or 0)
     settings = load_settings(Path("/config/telegram_config.json"), Path("/data"), core.DATA_DIR, token)
-    api.check(owner)
+    check_identity(api, owner, args.check)
     print(f"TZ 渠道查询已连接 @{api.username}，ID {api.bot_id}", flush=True)
     if settings.get("portal") and not (core.DATA_DIR / ".tz_portal.enc").is_file():
         print("请在容器中执行 python tz_bot.py --login 登录新后台。", flush=True)
@@ -242,6 +286,9 @@ def main():
         try:
             worker.poll()
             backoff.reset()
+        except Forbidden as exc:
+            print(f"{exc}，60 秒后重试。", file=sys.stderr)
+            time.sleep(60)
         except Retry as exc:
             delay = backoff.next_delay()
             print(f"{exc}，{delay} 秒后重试。", file=sys.stderr)

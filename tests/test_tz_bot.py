@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 import urllib.error
+import urllib.parse
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -33,6 +34,9 @@ class TestTZChannelQuery(unittest.TestCase):
 
     def payload(self, index):
         request = self.api.http.open.call_args_list[index].args[0]
+        if request.get_method() == "GET":
+            url, _, query = request.full_url.partition("?")
+            return url, {k: json.loads(v) for k, v in urllib.parse.parse_qsl(query)}
         return request.full_url, json.loads(request.data)
 
     def test_direct_group_query_and_offset_after_restart(self):
@@ -107,6 +111,49 @@ class TestTZChannelQuery(unittest.TestCase):
             self.api.call("getUpdates")
         self.assertNotIn("120:test", str(error.exception))
         self.assertNotIn("secret", str(error.exception))
+
+    def test_read_methods_get_and_write_post(self):
+        self.api.http.open.side_effect = [response({}) for _ in range(4)]
+        for method in ("getMe", "getWebhookInfo", "getUpdates"):
+            self.api.call(method)
+            request = self.api.http.open.call_args.args[0]
+            self.assertEqual(request.get_method(), "GET")
+            self.assertEqual(request.full_url, self.api.prefix + method)
+            self.assertIsNone(request.data)
+            self.assertFalse(request.has_header("Content-type"))
+            self.assertIn("TZ-Channel-Query", request.get_header("User-agent"))
+        self.api.call("sendMessage", text="hello")
+        request = self.api.http.open.call_args.args[0]
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(request.full_url, self.api.prefix + "sendMessage")
+        self.assertEqual(json.loads(request.data), {"text": "hello"})
+
+    def test_403_diagnostics_no_secrets(self):
+        for headers, expected in [
+            ({"cf-mitigated": "challenge", "CF-Ray": "abcd1234abcd5678-SIN"}, "Cloudflare 验证页，CF-Ray=abcd1234abcd5678-SIN"),
+            ({"Content-Type": "text/html", "CF-Ray": "secret"}, "HTML"),
+            ({"Content-Type": "application/json"}, "JSON"),
+        ]:
+            self.api.http.open.side_effect = urllib.error.HTTPError(
+                self.api.prefix, 403, "secret", headers, io.BytesIO(b"secret"))
+            with self.assertRaises(tz.Forbidden) as exc:
+                tz.check_identity(self.api, 0, True)
+            self.assertIn(expected, str(exc.exception))
+            self.assertNotIn("secret", str(exc.exception))
+            self.assertNotIn("120:test", str(exc.exception))
+            with self.assertRaises(tz.TZError) as denied:
+                self.api.call("sendMessage", text="demo")
+            self.assertNotIsInstance(denied.exception, tz.Forbidden)
+
+    def test_startup_getme_waits_without_polling_or_restarting(self):
+        self.api.http.open.side_effect = [
+            urllib.error.HTTPError(self.api.prefix, 403, "blocked", {}, io.BytesIO()),
+            response({"id": 120, "is_bot": True}), response({"url": ""})]
+        with patch("tz_bot.time.sleep") as sleep, patch("sys.stderr", new=io.StringIO()):
+            tz.check_identity(self.api, 0, False)
+        sleep.assert_called_once_with(60)
+        self.assertEqual([c.args[0].full_url.split("/")[-1] for c in self.api.http.open.call_args_list],
+                         ["getMe", "getMe", "getWebhookInfo"])
 
     def test_transient_send_does_not_skip_update(self):
         self.api.http.open.side_effect = [response([{"update_id": 12, "message": message("/help")}]), TimeoutError()]
