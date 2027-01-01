@@ -1,0 +1,56 @@
+name: Publish TZ channel query
+
+on:
+  push:
+    branches: [feature/tz-server-channel-query]
+    paths:
+      - .github/workflows/tz-image.yml
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    if: github.repository == 'dayou0168/channel-query'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      IMAGE: ghcr.io/dayou0168/channel-query:tz-35b24d79
+      SOURCE: 35b24d7944e92ffb78ec9fbe33d1214f1aabe6e6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+
+      - name: Build TZ worker and test without network access
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          docker build --platform linux/amd64 -f Dockerfile.tz \
+            --label org.opencontainers.image.source=https://github.com/dayou0168/channel-query \
+            --label "org.opencontainers.image.revision=$SOURCE" \
+            -t "$IMAGE" .
+          docker run --rm --network none "$IMAGE" --help
+          docker run --rm --network none --entrypoint python "$IMAGE" -m py_compile channel_query_app.py telegram_bot.py tz_bot.py
+          docker run --rm --network none --entrypoint python -v "$PWD/tests:/app/tests:ro" "$IMAGE" -m unittest discover -s tests -v
+
+      - name: Publish only the TZ tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$(mktemp -d)"
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+
+      - name: Verify anonymous pull and revision
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$(mktemp -d)"
+          docker image rm "$IMAGE"
+          docker pull "$IMAGE"
+          test "$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$IMAGE")" = "$SOURCE"
+          docker inspect --format '{{ index .RepoDigests 0 }}' "$IMAGE" | tee -a "$GITHUB_STEP_SUMMARY"
