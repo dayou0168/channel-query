@@ -1,6 +1,6 @@
 # TZ 渠道查询机器人
 
-在原渠道查询机器人所在服务器上，使用 [Compose 模板](../docker-compose.tz.yml) 创建或更新独立的 `tz-channel-query` 项目。[镜像构建记录](https://github.com/dayou0168/channel-query/actions/runs/53091813664) 包含离线测试与匿名拉取验证。无需在 TZ 服务器增加端口。
+在原渠道查询机器人所在服务器上，使用 [Compose 模板](../docker-compose.tz.yml) 创建或更新独立的 `tz-channel-query` 项目。[镜像构建记录](https://github.com/dayou0168/channel-query/actions/runs/53251366761) 包含离线测试与匿名拉取验证。无需在 TZ 服务器增加端口。
 
 **任意加入该机器人的 TZ 超级群都可以查询，无需群授权。** 回复会显示账号和注册 IP，请留意入群范围，建议使用只有会员列表与渠道统计查看权限的后台账号。
 
@@ -10,13 +10,23 @@
 2. 将模板中的 `TZ_BOT_API_BASE` 设为 TZ 的 HTTPS 根地址，去掉末尾的 `/bot`。填写 `TZ_BOT_TOKEN`，将 `TZ_QUERY_PORTAL` 设为新后台完整的 `https://admin.example.com/#/login` 形式的登录地址，保留引号。原有 `/#/user/user` 形式也可以继续使用，登录命令始终先打开 `/#/login`，成功后验证会员列表。新后台模式必须设置此项，留空将启用旧版查询逻辑。
 3. `CHANNEL_QUERY_MASTER_KEY` 使用原渠道查询容器的主密钥。模板按 [原面板编排](../docker-compose.baota.yml) 只读挂载原配置和数据。实际目录不同可修改冒号左边的路径。`/config/telegram_config.json` 应包含 Google 表格链接，如果旧服务用环境变量指定表格或服务账号，在新项目中也设置 `CHANNEL_QUERY_SHEET_URL` 或 `CHANNEL_QUERY_SERVICE_ACCOUNT_FILE`。
 4. `TZ_OWNER_ID` 可留空。如需私聊查询，在这里填自己的 TZ 数字 ID。发送 `/id` 可查看本人的 ID。
-5. 拉取镜像并启动，然后在机器人服务器的终端运行以下命令。
+5. 拉取镜像并启动。已有项目只需更新镜像，保留原 Compose 项目、数据卷、主密钥与表格配置。
+
+## 自动续期
+
+机器人启动后及之后约每 10 分钟会打开一次会员列表，检查会话并保存后台更新的登录状态。账号、登录 IP 和渠道统计查询成功后也会保存变更。定时检查不向群内发消息。
+
+如后台只需用户名和密码，可在机器人服务器终端执行一次以下命令，启用过期自动重登。
 
 ```bash
-docker exec -it tz-channel-query python tz_bot.py --login
+docker exec -it tz-channel-query python tz_bot.py --auto-login
 ```
 
-核对显示的后台域名，按提示输入新后台用户名、密码和本次 Google 验证码。未启用验证码时直接回车。出现“登录成功”后无需重启。登录过期后重新执行同一命令。密码、验证码和密钥请留在本机。
+核对终端显示的后台地址，再输入新后台用户名和密码。出现“登录成功，已启用自动续期和过期重登”即可，正在运行的机器人会读取新设置。原版本没有保存密码，升级后需要执行一次此命令才能在会话失效后重登。
+
+- 机器人使用原主密钥将本次输入的账号、密码和会话加密保存在 `/state/.tz_portal.enc`。仅向相同 HTTPS 站点的正常登录页面提交。请保护好主密钥和数据卷，避免将密码发到聊天或填入 Compose。建议使用专门的只读账号。
+- 若发现登录页或查询收到同站点的 HTTP 401，机器人会尝试重新登录，验证会员列表后重试原查询一次。普通网络错误不会触发持续登录。自动登录失败时保留原会话，至少等待 15 分钟再尝试。连续失败 3 次暂停自动重登，核实账号和密码后重新执行上述命令可恢复。
+- 需要动态验证码或不希望保存密码时，执行 `docker exec -it tz-channel-query python tz_bot.py --login`。手动验证成功后只保留新会话，并移除之前保存的自动重登信息。定时检查继续运行。若后台要求额外验证，仍需要人工登录。
 
 ## 查询
 
