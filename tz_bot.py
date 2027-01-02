@@ -255,13 +255,15 @@ def check_identity(api, owner, once):
 def main():
     parser = argparse.ArgumentParser(description="TZ 渠道查询")
     parser.add_argument("--check", action="store_true", help="校验配置和机器人身份，不消费消息")
-    parser.add_argument("--login", action="store_true", help="交互登录新后台并验证会话")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--login", action="store_true", help="仅保存会话，关闭过期自动重登")
+    mode.add_argument("--auto-login", action="store_true", help="交互登录并加密保存账号密码，开启自动重登")
     args = parser.parse_args()
     os.umask(0o077)
-    if args.login:
+    if args.login or args.auto_login:
         origin = supp_portal.origin_for(os.getenv("TZ_QUERY_PORTAL", ""))
         try:
-            supp_portal.login(origin, core.DATA_DIR / ".tz_portal.enc")
+            supp_portal.login(origin, core.DATA_DIR / ".tz_portal.enc", remember=args.auto_login)
         except supp_portal.PortalError:
             raise
         except Exception as exc:
@@ -277,12 +279,16 @@ def main():
     check_identity(api, owner, args.check)
     print(f"TZ 渠道查询已连接 @{api.username}，ID {api.bot_id}", flush=True)
     if settings.get("portal") and not (core.DATA_DIR / ".tz_portal.enc").is_file():
-        print("请在容器中执行 python tz_bot.py --login 登录新后台。", flush=True)
+        print("请在容器中运行 python tz_bot.py --auto-login 开启自动续期，或用 --login 仅保存会话。", flush=True)
     if args.check:
         return
     worker = Worker(api, owner, settings, core.DATA_DIR)
     backoff = queries.RetryBackoff()
+    next_check = 0
     while True:
+        if settings.get("portal") and time.monotonic() >= next_check:
+            supp_portal.maintain(settings["portal"])
+            next_check = time.monotonic() + 600
         try:
             worker.poll()
             backoff.reset()

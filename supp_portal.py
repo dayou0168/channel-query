@@ -5,6 +5,7 @@ import getpass
 import json
 import re
 import sys
+import time
 from contextlib import contextmanager
 from urllib.parse import urlsplit
 
@@ -155,41 +156,107 @@ def open_page(instance, origin, session=None, *, login_page=False):
     return page
 
 
-def origin_for_page(page):
-    url = urlsplit(page.url)
+def url_origin(address):
+    url = urlsplit(address)
     return f"{url.scheme}://{url.netloc}"
 
 
+def origin_for_page(page):
+    return url_origin(page.url)
+
+
 def ready(page, origin):
-    if origin_for_page(page) != origin or page.locator("input[type=password]").first.is_visible():
-        raise PortalError(LOGIN_REQUIRED)
+    require_session(page, origin)
     page.get_by_placeholder(SEARCH, exact=True).wait_for(state="visible")
     table = page.locator(TABLE)
-    table.locator("tbody tr.el-table__row:visible, .el-table__empty-text:visible").first.wait_for(state="visible")
+    page.locator(f"{TABLE} tbody tr.el-table__row:visible, {TABLE} .el-table__empty-text:visible, "
+                 "input[type=password]:visible").first.wait_for(state="visible")
     table.locator(".el-loading-mask:visible").first.wait_for(state="hidden")
+    require_session(page, origin)
     if page.locator(".el-message--error:visible").count():
         raise PortalError("后台返回错误，请核对登录和查询权限。")
     return table
 
 
-def login(origin, state_file):
-    if not sys.stdin.isatty():
-        raise PortalError("请使用 docker exec -it 进行交互登录。")
-    if not core.get_fernet_cipher():
-        raise PortalError("请设置 CHANNEL_QUERY_MASTER_KEY。")
+class SessionExpired(PortalError):
+    def __init__(self):
+        super().__init__(LOGIN_REQUIRED)
+
+
+def require_session(page, origin):
+    if origin_for_page(page) != origin:
+        raise PortalError("后台域名发生跳转，已停止。")
+    if (urlsplit(page.url).fragment.split("?")[0] == "/login"
+            or page.locator("input[type=password]").first.is_visible()):
+        raise SessionExpired()
+
+
+@contextmanager
+def state_lock(state_file):
+    # The container worker and a separate docker exec login share the same volume.
+    with state_file.with_suffix(".lock").open("a+b") as lock:
+        if sys.platform == "linux":
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def save_record(state_file, record):
+    tmp = state_file.with_suffix(".tmp.enc")
+    try:
+        core.secure_write_text(tmp, json.dumps(record))
+        tmp.replace(state_file)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def load_record(origin, state_file):
+    if not state_file.is_file():
+        raise PortalError(LOGIN_REQUIRED)
+    data = json.loads(core.secure_read_text(state_file))
+    if data.get("origin") != origin or not isinstance(data.get("session"), dict):
+        raise PortalError(LOGIN_REQUIRED)
+    return data
+
+
+def read_session(origin, state_file):
+    return load_record(origin, state_file)["session"]
+
+
+def capture_session(page, origin, session):
+    """Persist browser-managed renewal only after successful portal operations."""
+    if not isinstance(session, dict):
+        return
+    state_file = core.DATA_DIR / ".tz_portal.enc"
+    if not state_file.is_file():
+        return
+    require_session(page, origin)
+    updated = page.context.storage_state(indexed_db=True)
+    if updated == session or not (updated.get("cookies") or updated.get("origins")):
+        return
+    with state_lock(state_file):
+        data = load_record(origin, state_file)
+        if data["session"] != session:
+            # A newer manual login takes precedence. Use it for the next batch.
+            updated = data["session"]
+        else:
+            data["session"] = updated
+            save_record(state_file, data)
+        session.clear()
+        session.update(updated)
+
+
+def sign_in(origin, username, password, *, interactive=False):
     with browser() as instance:
         page = open_page(instance, origin, login_page=True)
         if not page.locator("input[type=password]").first.is_visible():
             raise PortalError("未出现登录表单。")
-        print("仅登录此后台：" + origin + "/#/login", flush=True)
-        username = input("后台用户名：").strip()
-        password = getpass.getpass("后台密码：")
-        if not username or not password or origin_for_page(page) != origin:
-            raise PortalError("请核对后台地址和登录信息。")
+        if origin_for_page(page) != origin or urlsplit(page.url).fragment.split("?")[0] != "/login":
+            raise PortalError("登录页地址发生变化。")
         page.get_by_placeholder("用户名", exact=True).fill(username)
         page.locator("input[type=password]").first.fill(password)
         code_field = page.get_by_placeholder("Google 验证码", exact=False)
-        if code_field.is_visible():
+        if interactive and code_field.is_visible():
             code = getpass.getpass("本次 Google 验证码（未启用直接回车）：").strip()
             if code:
                 code_field.fill(code)
@@ -201,21 +268,97 @@ def login(origin, state_file):
         page.goto(origin + "/#/user/user", wait_until="domcontentloaded")
         ready(page, origin)
         session = page.context.storage_state(indexed_db=True)
-        # Verify the authenticated session is reusable before replacing any previous session.
-        ready(open_page(instance, origin, session), origin)
-        tmp = state_file.with_suffix(".tmp")
-        core.secure_write_text(tmp, json.dumps({"origin": origin, "session": session}))
-        tmp.replace(state_file)
-    print("登录成功，已验证用户列表，机器人会自动使用新会话。")
+        verified = open_page(instance, origin, session)
+        ready(verified, origin)
+        verified.wait_for_load_state("networkidle")
+        require_session(verified, origin)
+        # Opening the verification page can itself rotate cookies or tokens.
+        return verified.context.storage_state(indexed_db=True)
 
 
-def read_session(origin, state_file):
-    if not state_file.is_file():
-        raise PortalError(LOGIN_REQUIRED)
-    data = json.loads(core.secure_read_text(state_file))
-    if data.get("origin") != origin:
-        raise PortalError(LOGIN_REQUIRED)
-    return data["session"]
+def login(origin, state_file, *, remember=False):
+    if not sys.stdin.isatty():
+        raise PortalError("请使用 docker exec -it 进行交互登录。")
+    if not core.get_fernet_cipher():
+        raise PortalError("请设置 CHANNEL_QUERY_MASTER_KEY。")
+    print("仅登录此后台：" + origin + "/#/login", flush=True)
+    if remember:
+        print("启用自动续期。账号和密码将加密保存在本机数据卷，仅用于此后台。", flush=True)
+    username = input("后台用户名：").strip()
+    password = getpass.getpass("后台密码：")
+    if not username or not password:
+        raise PortalError("请核对后台地址和登录信息。")
+    with state_lock(state_file):
+        session = sign_in(origin, username, password, interactive=not remember)
+        data = {"origin": origin, "session": session}
+        if remember:
+            data["renewal"] = {"username": username, "password": password}
+        save_record(state_file, data)
+    print("登录成功，已启用自动续期和过期重登。" if remember else
+          "登录成功，已验证用户列表，未保存密码，过期自动重登已关闭。", flush=True)
+
+
+def renew_expired(origin, previous):
+    state_file = core.DATA_DIR / ".tz_portal.enc"
+    with state_lock(state_file):
+        data = load_record(origin, state_file)
+        if data["session"] != previous:
+            return  # A manual login or another renewal has already replaced this session.
+        credentials = data.get("renewal")
+        if not credentials or data.get("paused"):
+            raise PortalError(LOGIN_REQUIRED)
+        now = time.time()
+        if now < data.get("retry_after", 0):
+            raise PortalError("后台登录暂时不可用，请稍后重试。")
+        # Limit attempts across container restarts and bursts of group messages.
+        data["retry_after"] = now + 900
+        save_record(state_file, data)
+        try:
+            fresh = sign_in(origin, credentials["username"], credentials["password"])
+        except Exception as exc:
+            data["failures"] = data.get("failures", 0) + 1
+            data["paused"] = data["failures"] >= 3
+            save_record(state_file, data)
+            status = "已暂停，请重新设置自动续期" if data["paused"] else "15 分钟内不再尝试"
+            print(f"后台自动登录失败 ({type(exc).__name__})，{status}。", file=sys.stderr)
+            raise PortalError("后台自动登录失败，请联系管理员检查登录状态。") from None
+        data["session"] = fresh
+        data.pop("failures", None)
+        data["retry_after"] = time.time() + 60
+        save_record(state_file, data)
+    print("后台会话已自动重新登录并验证。", flush=True)
+
+
+def with_renewal(origin, operation):
+    state_file = core.DATA_DIR / ".tz_portal.enc"
+    session = read_session(origin, state_file)
+    try:
+        return operation(session)
+    except SessionExpired:
+        renew_expired(origin, session)
+    # Retry exactly once. This operation reads the portal and never sends a bot reply.
+    return operation(read_session(origin, state_file))
+
+
+def keep_alive(origin):
+    def visit(session):
+        with browser() as instance:
+            page = open_page(instance, origin, session)
+            ready(page, origin)
+            page.wait_for_load_state("networkidle")
+            capture_session(page, origin, session)
+    with_renewal(origin, visit)
+
+
+def maintain(origin):
+    if not (core.DATA_DIR / ".tz_portal.enc").is_file():
+        return
+    try:
+        keep_alive(origin)
+    except PortalError as exc:
+        print(f"后台会话检查：{exc}", file=sys.stderr)
+    except Exception as exc:
+        print(f"后台会话检查失败 ({type(exc).__name__})，保留原会话。", file=sys.stderr)
 
 
 def click_and_wait(page, action):
@@ -224,6 +367,8 @@ def click_and_wait(page, action):
                                       and r.method != "OPTIONS") as completed:
         action.click()
     response = completed.value.response()
+    if response is not None and response.status == 401 and origin_for_page(page) == url_origin(response.url):
+        raise SessionExpired()
     if response is None or not response.ok:
         raise PortalError("后台查询未成功，请检查登录状态和权限。")
     page.wait_for_load_state("networkidle")
@@ -291,11 +436,11 @@ def resolve_channel(code, mapping):
 
 
 def stats_ready(page, origin):
-    if origin_for_page(page) != origin or page.locator("input[type=password]").first.is_visible():
-        raise PortalError(LOGIN_REQUIRED)
+    require_session(page, origin)
     page.get_by_placeholder(CHANNEL_INPUT, exact=True).wait_for(state="visible")
     page.wait_for_load_state("networkidle")
     page.locator(".el-loading-mask:visible").first.wait_for(state="hidden")
+    require_session(page, origin)
     if page.locator(".el-message--error:visible").count():
         raise PortalError("渠道统计查询失败，请检查后台权限。")
     for label in ("选择开始时间", "选择结束时间"):
@@ -385,6 +530,7 @@ def channel_counts(instance, origin, session, sources):
         for offset in range(0, len(sources), 50):
             result = fetch_counts(page, origin, sources[offset:offset + 50])
             counts = [a + b for a, b in zip(counts, result)]
+        capture_session(page, origin, session)
         return tuple(counts)
     finally:
         context.close()
@@ -400,6 +546,10 @@ def format_stats(code, counts):
 
 
 def query(text, settings, is_ip):
+    return with_renewal(settings["portal"], lambda session: query_once(text, settings, is_ip, session))
+
+
+def query_once(text, settings, is_ip, session):
     origin = settings["portal"]
     mode = "auto"
     if not is_ip and text.startswith(("查询 ", "/query ", "渠道 ", "来源 ")):
@@ -408,7 +558,6 @@ def query(text, settings, is_ip):
     keys = bot.parse_ip_query(text) if is_ip else core.parse_accounts(text)
     if not keys:
         return "请检查账号或 IPv4 地址格式。"
-    session = read_session(origin, core.DATA_DIR / ".tz_portal.enc")
     lines, rows = [], []
     sheet = None
     code = not is_ip and mode != "account" and len(keys) == 1 and keys[0] == text
@@ -434,6 +583,7 @@ def query(text, settings, is_ip):
         for value in batches:
             page = open_page(instance, origin, session)
             batch = search(page, origin, value, is_ip)
+            capture_session(page, origin, session)
             page.context.close()
             if not is_ip:
                 requested = set(value.splitlines())
